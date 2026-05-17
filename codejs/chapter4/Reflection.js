@@ -1,0 +1,124 @@
+import { List, Dict, Any } from 'typing';
+// 假设 llm_client.py 文件已存在，并从中导入 HelloAgentsLLM 类
+import { HelloAgentsLLM } from 'llm_client';
+
+// --- 模块 1: 记忆模块 ---
+
+class Memory {
+  /** 一个简单的短期记忆模块，用于存储智能体的行动与反思轨迹。 */
+  constructor() {
+    // 初始化一个空列表来存储所有记录
+    this.records: List[Dict[str, Any]] = [];
+
+  }
+  add_record(record_type, content) {
+    /** 向记忆中添加一条新记录。 参数: - record_type (str): 记录的类型 ('execution' 或 'reflection')。 - content (str): 记录的具体内容 (例如，生成的代码或反思的反馈)。 */
+    this.records.push({"type": record_type, "content": content});
+    console.log(`📝 记忆已更新，新增一条 '${record_type}' 记录。`);
+
+  }
+  get_trajectory() {
+    /** 将所有记忆记录格式化为一个连贯的字符串文本，用于构建提示词。 */
+    let trajectory = "";
+    for (const record of this.records) {
+      if (record['type'] == 'execution') {
+        trajectory += `--- 上一轮尝试 (代码) ---\n${record['content']}\n\n`;
+      } else if (record['type'] == 'reflection') {
+        trajectory += `--- 评审员反馈 ---\n${record['content']}\n\n`;
+      }
+    }
+    return trajectory.trim();
+
+  }
+  get_last_execution() {
+    /** 获取最近一次的执行结果 (例如，最新生成的代码)。 */
+    for (const record of reversed(this.records)) {
+      if (record['type'] == 'execution') {
+        return record['content'];
+      }
+    }
+    return null;
+
+  }
+}
+// --- 模块 2: Reflection 智能体 ---
+
+// 1. 初始执行提示词
+let INITIAL_PROMPT_TEMPLATE = ` 你是一位资深的Python程序员。请根据以下要求，编写一个Python函数。 你的代码必须包含完整的函数签名、文档字符串，并遵循PEP 8编码规范。 要求: {task} 请直接输出代码，不要包含任何额外的解释。 `;
+
+// 2. 反思提示词
+let REFLECT_PROMPT_TEMPLATE = ` 你是一位极其严格的代码评审专家和资深算法工程师，对代码的性能有极致的要求。 你的任务是审查以下Python代码，Math.pow(并专注于找出其在, 算法效率)**上的主要瓶颈。 {task} \`\`\`python {code} \`\`\` 请分析该代码的时间复杂度，Math.pow(并思考是否存在一种, 算法上更优)**的解决方案来显著提升性能。 如果存在，请清晰地指出当前算法的不足，并提出具体的、可行的改进算法建议（例如，使用筛法替代试除法）。 如果代码在算法层面已经达到最优，才能回答“无需改进”。 请直接输出你的反馈，不要包含任何额外的解释。 `;
+
+// 3. 优化提示词
+let REFINE_PROMPT_TEMPLATE = ` 你是一位资深的Python程序员。你正在根据一位代码评审专家的反馈来优化你的代码。 {task} {last_code_attempt} {feedback} 请根据评审员的反馈，生成一个优化后的新版本代码。 你的代码必须包含完整的函数签名、文档字符串，并遵循PEP 8编码规范。 请直接输出优化后的代码，不要包含任何额外的解释。 `;
+
+class ReflectionAgent {
+  constructor(llm_client, max_iterations = 3) {
+    this.llm_client = llm_client;
+    this.memory = Memory();
+    this.max_iterations = max_iterations;
+
+  }
+  run(task) {
+    console.log(`\n--- 开始处理任务 ---\n任务: ${task}`);
+
+    // --- 1. 初始执行 ---
+    console.log("\n--- 正在进行初始尝试 ---");
+    let initial_prompt = INITIAL_PROMPT_TEMPLATE.format({ task: task });
+    let initial_code = this._get_llm_response(initial_prompt);
+    this.memory.add_record("execution", initial_code);
+
+    // --- 2. 迭代循环：反思与优化 ---
+    for (const i of range(this.max_iterations)) {
+      console.log(`\n--- 第 ${i+1}/${this.max_iterations} 轮迭代 ---`);
+
+      // a. 反思
+      console.log("\n-> 正在进行反思...");
+      let last_code = this.memory.get_last_execution();
+      let reflect_prompt = REFLECT_PROMPT_TEMPLATE.format({ task: task, code: last_code });
+      let feedback = this._get_llm_response(reflect_prompt);
+      this.memory.add_record("reflection", feedback);
+
+      // b. 检查是否需要停止
+      if ("无需改进" in feedback || "no need for improvement" in feedback.toLowerCase()) {
+        console.log("\n✅ 反思认为代码已无需改进，任务完成。");
+        break;
+
+      }
+      // c. 优化
+      console.log("\n-> 正在进行优化...");
+      let refine_prompt = REFINE_PROMPT_TEMPLATE.format({ task: task, last_code_attempt: last_code, feedback: feedback });
+      let refined_code = this._get_llm_response(refine_prompt);
+      this.memory.add_record("execution", refined_code);
+
+    }
+    let final_code = this.memory.get_last_execution();
+    console.log(`\n--- 任务完成 ---\n最终生成的代码:\n${final_code}`);
+    return final_code;
+
+  }
+  _get_llm_response(prompt) {
+    /** 一个辅助方法，用于调用LLM并获取完整的流式响应。 */
+    let messages = [{"role": "user", "content": prompt}];
+    // 确保能处理生成器可能返回None的情况
+    let response_text = this.llm_client.think({ messages: messages }) || "";
+    return response_text;
+
+  }
+}
+// Entry point
+  // 1. 初始化LLM客户端 (请确保你的 .env 和 llm_client.py 文件配置正确)
+  try {
+    let llm_client = HelloAgentsLLM();
+  } catch (e) {
+    console.log(`初始化LLM客户端时出错: ${e}`);
+    exit();
+
+  }
+  // 2. 初始化 Reflection 智能体，设置最多迭代2轮
+  let agent = ReflectionAgent(llm_client, { max_iterations: 2 });
+
+  // 3. 定义任务并运行智能体
+  let task = "编写一个Python函数，找出1到n之间所有的素数 (prime numbers)。";
+  agent.run(task);
+
